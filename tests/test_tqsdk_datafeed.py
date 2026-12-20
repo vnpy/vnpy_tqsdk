@@ -1,7 +1,9 @@
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -157,7 +159,9 @@ def test_query_bar_history_free_version() -> None:
         interval=Interval.MINUTE,
     )
 
-    bars: list[BarData] = TqsdkDatafeed().query_bar_history(req, output=logs.append)
+    with patch("vnpy_tqsdk.tqsdk_datafeed.datetime", wraps=datetime) as clock:
+        clock.now.return_value = _BAR_DT.replace(minute=3)
+        bars: list[BarData] = TqsdkDatafeed().query_bar_history(req, output=logs.append)
 
     assert isinstance(_State.api, _TqApi)
     assert _State.api.calls == [{"symbol": "SHFE.rb2410", "duration_seconds": 60, "data_length": 10000}]
@@ -179,7 +183,84 @@ def test_query_bar_history_free_version_warns_short_history() -> None:
         interval=Interval.MINUTE,
     )
 
-    bars: list[BarData] = TqsdkDatafeed().query_bar_history(req, output=logs.append)
+    with patch("vnpy_tqsdk.tqsdk_datafeed.datetime", wraps=datetime) as clock:
+        clock.now.return_value = _BAR_DT.replace(minute=1)
+        bars: list[BarData] = TqsdkDatafeed().query_bar_history(req, output=logs.append)
 
     assert [bar.datetime for bar in bars] == [_BAR_DT]
     assert logs == ["Tqsdk免费版只能获取最近10000根K线，本次数据从2024-01-15 10:00:00开始"]
+
+
+@pytest.mark.parametrize("pro", [False, True])
+def test_query_bar_history_cutoff(pro: bool) -> None:
+    _State.pro = pro
+    _State.frame = _frame([_nano(_BAR_DT + timedelta(minutes=i)) for i in (0, 1, 2, 1380, 1440)])
+    req: HistoryRequest = _request("rb2410", Exchange.SHFE, Interval.MINUTE)
+    req.start = _BAR_DT
+    req.end = _BAR_DT.astimezone(ZoneInfo("UTC")) + timedelta(minutes=1)
+
+    bars: list[BarData] = TqsdkDatafeed().query_bar_history(req)
+
+    assert [bar.datetime for bar in bars] == [_BAR_DT]
+    assert isinstance(_State.api, _TqApi)
+    assert _State.api.closed
+    if pro:
+        assert _State.api.calls[0]["end_dt"] == req.end
+
+
+@pytest.mark.parametrize("interval", [Interval.MINUTE, Interval.HOUR, Interval.DAILY])
+def test_free_history_keeps_completed_last_bar(interval: Interval) -> None:
+    _State.pro = False
+    _State.frame = _FRAME
+    req: HistoryRequest = _request("rb2410", Exchange.SHFE, interval)
+    req.end = None
+
+    bars: list[BarData] = TqsdkDatafeed().query_bar_history(req)
+
+    assert [bar.datetime for bar in bars] == [_BAR_DT]
+    assert isinstance(_State.api, _TqApi)
+    assert _State.api.closed
+
+
+@pytest.mark.parametrize("pro", [False, True])
+def test_query_error_closes_api(pro: bool) -> None:
+    _State.pro = pro
+    method: str = "get_kline_data_series" if pro else "get_kline_serial"
+    req: HistoryRequest = _request("rb2410", Exchange.SHFE, Interval.MINUTE)
+
+    with patch.object(_TqApi, method, side_effect=TimeoutError), pytest.raises(TimeoutError):
+        TqsdkDatafeed().query_bar_history(req)
+
+    assert isinstance(_State.api, _TqApi)
+    assert _State.api.closed
+
+
+def test_unsupported_interval_skips_connection() -> None:
+    _State.api = None
+    req: HistoryRequest = _request("rb2410", Exchange.SHFE, Interval.WEEKLY)
+    assert TqsdkDatafeed().query_bar_history(req) == []
+    assert _State.api is None
+
+
+@pytest.mark.parametrize("pro", [False, True])
+def test_midnight_includes_only_the_requested_day(pro: bool) -> None:
+    _State.pro = pro
+    midnight: datetime = _BAR_DT.replace(hour=0) + timedelta(days=1)
+    _State.frame = _frame([_nano(midnight - timedelta(minutes=1)), _nano(midnight)])
+    req: HistoryRequest = _request("rb2410", Exchange.SHFE, Interval.MINUTE)
+    req.end = datetime(2024, 1, 15)
+
+    bars: list[BarData] = TqsdkDatafeed().query_bar_history(req)
+
+    assert [bar.datetime for bar in bars] == [midnight - timedelta(minutes=1)]
+
+
+@pytest.mark.parametrize("times", [[], [float("nan"), 0, -1]])
+def test_free_history_empty_or_padding(times: list[float]) -> None:
+    _State.pro = False
+    _State.frame = _frame(times)
+    req: HistoryRequest = _request("rb2410", Exchange.SHFE, Interval.MINUTE)
+
+    assert TqsdkDatafeed().query_bar_history(req) == []
+    assert isinstance(_State.api, _TqApi)
+    assert _State.api.closed
